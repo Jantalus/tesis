@@ -57,7 +57,9 @@ std::uint64_t checksum(const unsigned char* p, std::size_t n) {
     return result;
 }
 
-extern "C" __attribute__((noinline)) void known_writes(unsigned char* dst) {
+extern "C" __attribute__((noinline)) void known_writes(unsigned char* dst,
+                                                       std::size_t capacity,
+                                                       bool bad_write) {
     dst[0] = 0x11;
     dst[1] = 0x22;
     auto* word = reinterpret_cast<std::uint32_t*>(dst + 4);
@@ -65,6 +67,10 @@ extern "C" __attribute__((noinline)) void known_writes(unsigned char* dst) {
     for (int i = 8; i < 16; ++i)
         dst[i] = static_cast<unsigned char>(i);
     dst[8] = 0x99;
+    if (bad_write) {
+        dst[-1] = 0xEE;
+        dst[capacity] = 0xEF;
+    }
 }
 
 __attribute__((noinline)) int run_known(std::size_t capacity, bool unaligned,
@@ -72,11 +78,7 @@ __attribute__((noinline)) int run_known(std::size_t capacity, bool unaligned,
     Buffer buffer = make_buffer(capacity, unaligned, direct);
     unsigned char* compressed = buffer.compressed;
 
-    known_writes(compressed);
-    if (bad_write) {
-        compressed[-1] = 0xEE;
-        compressed[capacity] = 0xEF;
-    }
+    known_writes(compressed, capacity, bad_write);
 
     std::printf("mode=known capacity=%zu address=%p before=%d after=%d "
                 "checksum=%016llx\n",

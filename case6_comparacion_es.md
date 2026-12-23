@@ -1,5 +1,38 @@
 # Caso 6 — Comportamiento de una biblioteca de terceros sobre un buffer del llamador
 
+## Actualización: control con guardas, 22 de diciembre de 2026
+
+El control ejecuta 12 escrituras dentro de un buffer de 64 bytes y, en una
+variante, dos escrituras adicionales dentro de las guardas de la misma
+asignación: `0xee` en el desplazamiento -1 y `0xef` en el 64. Se hicieron
+cinco ejecuciones medidas por configuración, además de una de calentamiento.
+
+| Configuración | Resultado en el control | Trabajo para obtenerlo |
+| --- | --- | --- |
+| TracerPIN | Registró las 14 escrituras y sus valores en orden; también las dos guardas | Compilar el llamador con DWARF y frame pointers; usar `-fname run_known -vname compressed -excl 0 -interior 1 -interior-size 0` |
+| Frida `MemoryAccessMonitor` | Un callback de primer acceso; no registra las 14 escrituras ni sus valores | Interceptar la función y configurar las páginas a observar |
+| Frida `Stalker` personalizado | Registró las 14 escrituras y sus valores en orden | Script específico que decodifica operandos, calcula direcciones y lee memoria después de cada instrucción |
+| Valgrind Lackey | La secuencia de direcciones y tamaños aparece en la traza filtrada; no incluye los valores | Generar y filtrar la traza del proceso completo; se requiere instrumentación adicional para valores |
+| DynamoRIO `drmemtrace` | La secuencia de direcciones y tamaños aparece en la traza convertida y filtrada; no incluye los valores | Registrar, convertir y filtrar la traza; se requiere un cliente adicional para valores |
+
+Las trazas de Lackey y DynamoRIO incluyen inicialización y otros accesos: filtrar
+por dirección no equivale a filtrar por llamada. En zlib, inicialmente
+TracerPIN registró 17 escrituras y el prototipo de Frida solo tres. El análisis
+encontró que Frida etiquetó 13 escrituras vectoriales como lecturas y calculó
+mal una dirección que utilizaba el índice `-2`. Tras corregir esos casos
+específicos, cinco ejecuciones de Frida coincidieron con la traza de TracerPIN
+en los 17 desplazamientos, tamaños, valores y su orden. Esto es evidencia para
+este ejemplo, no una prueba de que alguna herramienta capture todas las
+escrituras en cualquier programa.
+
+La demostración de guardas cubre escrituras fuera del buffer lógico, pero dentro
+de una asignación mayor: no prueba detección fuera de la asignación real. El
+registro de TracerPIN contiene direcciones y valores, pero no identifica la
+instrucción responsable en cada entrada de memoria. Los comandos, trazas y
+análisis están en `~/tesis-experiments/case6-2026-12-22-focused-control-zlib/`
+del host de investigación; los detalles y limitaciones están en
+[`case6_experiment/results.md`](case6_experiment/results.md).
+
 ## 1. Preguntas que queremos responder
 
 El caso de estudio debe comenzar por las preguntas, porque las herramientas se
@@ -283,12 +316,10 @@ Frida. Agregamos `case6_experiment/frida_value_trace.js`, un prototipo que
 combina `Interceptor` y `Stalker`:
 
 ```javascript
-const capturedAccess = operand.access === "w" ? "write" :
-    operand.access === "rw" ? "readwrite" : "read";
-
+// El prototipo decodifica cada operando de memoria y agrega un callout.
 iterator.putCallout(context => {
-    recordAccess(context, instructionAddress,
-                 capturedAccess, operand);
+    recordAccess(context, instructionAddress, instructionText,
+                 access, operand);
 });
 ```
 
@@ -309,13 +340,15 @@ sobrescritura final:
 0:11, 1:22, 4:ddccbbaa, 8:08, 9:09, ..., 15:0f, 8:99
 ```
 
-En zlib recuperó 16 eventos sobre el buffer: 13 lecturas y 3 escrituras. Un
-ejemplo de salida fue:
+En la primera ejecución sobre zlib, el prototipo etiquetó 13 escrituras
+vectoriales como lecturas y omitió otra escritura. Tras la corrección descrita
+al comienzo, registró 17 escrituras que coincidieron con TracerPIN. Ejemplos
+de la salida corregida:
 
 ```json
 {"operation":"write", "address":"...b400", "size":1,
  "bytes_after":"78"}
-{"operation":"read", "address":"...b420", "size":32,
+{"operation":"write", "address":"...b420", "size":32,
  "bytes_after":"6acbe243..."}
 ```
 
@@ -388,7 +421,7 @@ Pero no es universalmente mejor:
 
 - requiere una combinación específica de PIN, arquitectura y símbolos DWARF;
 - en la configuración original el filtro dinámico necesitó el puntero exacto retornado por `malloc()`; la extensión `-interior 1` elimina esa limitación para este caso;
-- su portabilidad y facilidad de instalación son peores que las de Frida; y
+- está limitado a las plataformas y versiones compatibles con PIN; y
 - Valgrind y DynamoRIO ofrecen una descripción más general de accesos, incluyendo lecturas, tamaños, instrucciones e hilos.
 
 La conclusión correcta es: TracerPIN está mejor alineado con la pregunta “¿qué valores escribió esta biblioteca en mi buffer?”. Con la extensión `-interior 1` puede además seguir el buffer normal con guardias, y `-interior-size` permite limitar la sección lógica. DynamoRIO es la alternativa más prometedora si queremos construir una solución equivalente y más general. Valgrind también puede hacerlo, pero exige crear una herramienta propia. Frida puede responderla mediante el prototipo implementado, aunque con mayor trabajo específico de arquitectura y con más limitaciones que TracerPIN.
@@ -421,8 +454,9 @@ En el caso zlib, todos los programas terminaron correctamente: zlib produjo
 334 bytes comprimidos. TracerPIN registró valores asociados con sus 17
 escrituras seleccionadas. Con `-interior 1 -interior-size 8192`, la nueva
 versión registró 352 eventos, incluyendo 17 escrituras sobre el destino y una
-escritura de la variable puntero. El prototipo de Frida registró 16 eventos sobre el
-buffer —13 lecturas y 3 escrituras— junto con sus bytes observados. Valgrind y
+escritura de la variable puntero. La primera versión del prototipo de Frida
+etiquetó 13 escrituras vectoriales como lecturas y omitió otra; tras corregir
+esos casos, sus 17 escrituras coincidieron con TracerPIN. Valgrind y
 DynamoRIO estándar registraron accesos detallados, pero no el contenido de
 cada escritura. `MemoryAccessMonitor` de Frida produjo solamente callbacks de
 página; no debe confundirse con la variante basada en `Stalker`.

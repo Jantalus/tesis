@@ -36,7 +36,9 @@ function effectiveAddress(context, memory) {
         if (index === null) return null;
         // The current workload uses small x86-64 index values. NativePointer
         // arithmetic is sufficient for this proof of concept.
-        address = address.add(index.toUInt32() * (value.scale || 1));
+        // The tested memcpy path uses rdx=-2. Treat small negative indexes as
+        // signed; this prototype still does not cover arbitrary 64-bit indexes.
+        address = address.add(index.toInt32() * (value.scale || 1));
     }
     return address.add(value.disp || 0);
 }
@@ -57,7 +59,7 @@ function readBytes(address, size) {
     }
 }
 
-function recordAccess(context, instructionAddress, access, memory) {
+function recordAccess(context, instructionAddress, instructionText, access, memory) {
     const address = effectiveAddress(context, memory);
     const size = memory.size || 1;
     if (!intersects(address, size)) return;
@@ -65,6 +67,8 @@ function recordAccess(context, instructionAddress, access, memory) {
     console.log(JSON.stringify({
         operation: access,
         instruction: instructionAddress,
+        instruction_text: instructionText,
+        operand_access: memory.access || null,
         address: address.toString(),
         size: size,
         bytes_after: readBytes(address, size),
@@ -82,26 +86,48 @@ function transform(iterator) {
         for (const operand of memoryOperands) {
             const capturedInstruction = instruction;
             const capturedInstructionAddress = instruction.address.toString();
-            const capturedAccess = operand.access === "w" ? "write" :
-                operand.access === "rw" ? "readwrite" : "read";
+            const capturedInstructionText = instruction.toString();
+            // Frida 17.17.0 reports these tested vector memory destinations as
+            // reads. Correct only the observed Intel-syntax destination forms.
+            const vectorStore = /^(vmovdqa64|vmovdqu64)\s+(?:[a-z0-9]+\s+)?ptr\s+\[/i.test(capturedInstructionText);
+            const capturedAccess = vectorStore ? "write" : operand.access === "w" ? "write" :
+                operand.access === "rw" ? "readwrite" :
+                operand.access === "r" ? "read" : "unknown";
             const capturedOperand = operand;
             iterator.putCallout(context => {
-                recordAccess(context, capturedInstructionAddress, capturedAccess,
-                             capturedOperand);
+                recordAccess(context, capturedInstructionAddress, capturedInstructionText,
+                             capturedAccess, capturedOperand);
             });
         }
     }
 }
 
 function followFunction(threadId, destination, size) {
-    target.base = ptr(destination);
-    target.size = Number(size);
+    const guard = getenv("STUDY_MONITOR_GUARDS") ? 32 : 0;
+    target.base = ptr(destination).sub(guard);
+    target.size = Number(size) + 2 * guard;
     console.log("TARGET", target.base, target.size, "thread", threadId);
 }
 
 function stopFunction(threadId) {
     target.base = null;
     target.size = 0;
+}
+
+// Diagnostic only: include initialization and events immediately before the
+// zlib call, marking its boundaries explicitly for comparison.
+const mallocWindow = getenv("STUDY_WINDOW_MALLOC") === 1;
+if (mallocWindow) {
+    Interceptor.attach(findGlobal("malloc"), {
+        onEnter(args) { this.track = args[0].toUInt32() === 8256; },
+        onLeave(result) {
+            if (this.track && !result.isNull()) {
+                target.base = ptr(result.toString());
+                target.size = 8256;
+                console.log("ALLOCATION", result, target.size);
+            }
+        }
+    });
 }
 
 const main = findGlobal("main");
@@ -129,9 +155,14 @@ const compress2 = findGlobal("compress2");
 if (compress2 !== null) {
     Interceptor.attach(compress2, {
         onEnter(args) {
-            followFunction(this.threadId, args[0], args[1].readULong());
+            console.log("COMPRESS2_ENTER", args[0]);
+            if (!mallocWindow)
+                followFunction(this.threadId, args[0], args[1].readULong());
         },
-        onLeave() { stopFunction(this.threadId); }
+        onLeave() {
+            console.log("COMPRESS2_LEAVE");
+            stopFunction(this.threadId);
+        }
     });
 }
 

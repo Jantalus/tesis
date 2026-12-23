@@ -10,7 +10,9 @@ const configuredCapacity = capacityPointer.isNull()
 
 function monitor(name, destination, size) {
   console.log("TARGET", name, destination, size);
-  MemoryAccessMonitor.enable({ base: destination, size: size }, {
+  const guardFlag = getenv(Memory.allocUtf8String("STUDY_MONITOR_GUARDS"));
+  const guard = guardFlag.isNull() ? 0 : 32;
+  MemoryAccessMonitor.enable({ base: destination.sub(guard), size: Number(size) + 2 * guard }, {
     onAccess(details) {
       console.log("ACCESS", details.operation, details.address,
                   details.from, details.threadId, details.pageIndex);
